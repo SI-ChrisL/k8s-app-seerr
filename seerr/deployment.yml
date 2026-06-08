@@ -1,0 +1,74 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: seerr
+  namespace: seerr
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: seerr
+  # Single replica on a ReadWriteOnce Longhorn volume: Recreate tears down the
+  # old pod before starting the new one. RollingUpdate (the default) would try
+  # to surge a second pod that cannot attach the already-mounted RWO volume and
+  # the rollout would deadlock on multi-attach.
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: seerr
+      annotations:
+        diun.enable: "true"
+    spec:
+      # The official seerr image runs as the non-root "node" user (UID 1000).
+      # fsGroup 1000 guarantees the migrated config volume is group-writable by
+      # that user. The overseerr data was written as 1000:1000 (PUID/PGID), so
+      # ownership already matches.
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: seerr
+          image: ghcr.io/seerr-team/seerr:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 5055
+              protocol: TCP
+          env:
+            - name: PORT
+              value: "5055"
+            - name: TZ
+              value: America/Chicago
+          volumeMounts:
+            # seerr stores its config at /app/config (linuxserver/overseerr used
+            # /config). The cloned volume root maps directly to this path.
+            - name: config
+              mountPath: /app/config
+          # First boot runs the in-place overseerr -> seerr migration, which can
+          # take a little while. startupProbe gives it up to ~5 min before the
+          # liveness probe starts policing the container.
+          startupProbe:
+            httpGet:
+              path: /api/v1/settings/public
+              port: 5055
+            periodSeconds: 10
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /api/v1/settings/public
+              port: 5055
+            periodSeconds: 15
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /api/v1/settings/public
+              port: 5055
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 3
+      restartPolicy: Always
+      volumes:
+        - name: config
+          persistentVolumeClaim:
+            claimName: seerr-pvc
